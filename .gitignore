@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Data and models
+data/*.csv
+models/*.joblib
+
+# Results
+results/*.csv
+results/*.json
+results/*.txt
+results/figures/*.png
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
