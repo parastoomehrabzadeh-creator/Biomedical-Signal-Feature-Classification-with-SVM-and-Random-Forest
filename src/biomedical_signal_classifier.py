@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 
 import joblib
 import matplotlib.pyplot as plt
@@ -40,9 +40,8 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import (
     RandomizedSearchCV,
-    StratifiedKFold,
+    StratifiedGroupKFold,
     StratifiedShuffleSplit,
-    train_test_split,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -70,13 +69,25 @@ def load_dataset(csv_path: Path) -> pd.DataFrame:
     return data
 
 
-def prepare_features(data: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
+def find_duplicate_columns(X: pd.DataFrame) -> List[str]:
     """
-    Split dataframe into numeric features and target.
+    Return columns whose values are exactly identical to an earlier column.
 
-    signal_id is removed because it is an identifier, not a predictive feature.
-    Non-numeric feature columns are excluded to keep the pipeline consistent with
-    the original assignment.
+    The check compares raw values only (no labels), so it does not leak target
+    information. In the provided dataset, the zcr_* summary statistics are copies
+    of rm_*, ae_max equals ds_max and cd_std equals ca_std.
+    """
+    return X.columns[X.T.duplicated(keep="first")].tolist()
+
+
+def prepare_features(data: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series, pd.Series]:
+    """
+    Split dataframe into numeric features, target and groups.
+
+    signal_id is removed from the features because it is an identifier, but it is
+    returned as the group label: several rows come from the same signal, and rows
+    of one signal must never be split between train and test.
+    Non-numeric feature columns and exact duplicate columns are excluded.
     """
     X = data.drop(columns=["class", "signal_id"], errors="ignore")
     X = X.select_dtypes(include=np.number)
@@ -85,7 +96,58 @@ def prepare_features(data: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
     if X.empty:
         raise ValueError("No numeric feature columns were found after preprocessing.")
 
-    return X, y
+    duplicate_columns = find_duplicate_columns(X)
+    if duplicate_columns:
+        print(f"Dropping {len(duplicate_columns)} duplicate columns: {duplicate_columns}")
+        X = X.drop(columns=duplicate_columns)
+
+    if "signal_id" in data.columns:
+        groups = data["signal_id"].astype(str)
+    else:
+        print("Warning: no signal_id column; each row is treated as its own group.")
+        groups = pd.Series(data.index.astype(str), index=data.index)
+
+    return X, y, groups
+
+
+def grouped_train_test_split(
+    X: pd.DataFrame,
+    y: pd.Series,
+    groups: pd.Series,
+    test_size: float,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series, pd.Series, pd.Series]:
+    """
+    Split into train/test so that every group lands entirely on one side, while
+    keeping the class ratio as close as possible (StratifiedGroupKFold).
+
+    The test fraction is approximated as 1 / round(1 / test_size): 0.20 -> 5 folds.
+    """
+    if not 0 < test_size < 1:
+        raise ValueError("test_size must be between 0 and 1.")
+
+    n_splits = max(2, int(round(1 / test_size)))
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_STATE)
+    train_idx, test_idx = next(splitter.split(X, y, groups))
+
+    return (
+        X.iloc[train_idx],
+        X.iloc[test_idx],
+        y.iloc[train_idx],
+        y.iloc[test_idx],
+        groups.iloc[train_idx],
+        groups.iloc[test_idx],
+    )
+
+
+def check_no_group_overlap(groups_train: pd.Series, groups_test: pd.Series) -> None:
+    """Raise an error if any signal_id appears in both train and test."""
+    shared = set(groups_train) & set(groups_test)
+    if shared:
+        examples = sorted(shared)[:5]
+        raise ValueError(
+            f"Data leakage: {len(shared)} signal_id value(s) appear in both train and "
+            f"test, e.g. {examples}."
+        )
 
 
 def generate_eda(data: pd.DataFrame, output_dir: Path) -> None:
@@ -230,6 +292,7 @@ def evaluate_model(
 def tune_models(
     X_train: pd.DataFrame,
     y_train: pd.Series,
+    groups_train: pd.Series,
     search_fraction: float = 0.40,
     n_iter_svm: int = 20,
     n_iter_rf: int = 30,
@@ -238,9 +301,11 @@ def tune_models(
     Tune SVM and Random Forest with randomized search.
 
     A stratified subset is used for search to keep runtime manageable. The best
-    estimators are refitted on the full training set afterward.
+    estimators are refitted on the full training set afterward. Cross-validation
+    folds are grouped by signal_id, so no signal is in both a training fold and
+    its validation fold.
     """
-    cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=RANDOM_STATE)
+    cv = StratifiedGroupKFold(n_splits=3, shuffle=True, random_state=RANDOM_STATE)
     scorer = make_scorer(f1_score, pos_label=POSITIVE_LABEL)
 
     if not 0 < search_fraction <= 1:
@@ -255,9 +320,11 @@ def tune_models(
         search_idx, _ = next(splitter.split(X_train, y_train))
         X_search = X_train.iloc[search_idx]
         y_search = y_train.iloc[search_idx]
+        groups_search = groups_train.iloc[search_idx]
     else:
         X_search = X_train
         y_search = y_train
+        groups_search = groups_train
 
     svm_pipe = Pipeline(
         steps=[
@@ -283,7 +350,7 @@ def tune_models(
         random_state=RANDOM_STATE,
         refit=True,
     )
-    svm_search.fit(X_search, y_search)
+    svm_search.fit(X_search, y_search, groups=groups_search)
     best_svm = svm_search.best_estimator_
     best_svm.fit(X_train, y_train)
 
@@ -320,7 +387,7 @@ def tune_models(
         random_state=RANDOM_STATE,
         refit=True,
     )
-    rf_search.fit(X_search, y_search)
+    rf_search.fit(X_search, y_search, groups=groups_search)
     best_rf = rf_search.best_estimator_
     best_rf.fit(X_train, y_train)
 
@@ -343,7 +410,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     model_dir.mkdir(parents=True, exist_ok=True)
 
     data = load_dataset(data_path)
-    X, y = prepare_features(data)
+    X, y, groups = prepare_features(data)
 
     print(f"Dataset shape: {data.shape}")
     print(f"Feature matrix shape: {X.shape}")
@@ -353,16 +420,16 @@ def run_pipeline(args: argparse.Namespace) -> None:
     if args.eda:
         generate_eda(data, output_dir)
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=args.test_size,
-        random_state=RANDOM_STATE,
-        stratify=y,
+    X_train, X_test, y_train, y_test, groups_train, groups_test = grouped_train_test_split(
+        X, y, groups, test_size=args.test_size
     )
+    check_no_group_overlap(groups_train, groups_test)
 
-    print(f"Train shape: {X_train.shape}")
-    print(f"Test shape : {X_test.shape}")
+    print(f"Train shape: {X_train.shape} ({groups_train.nunique()} signals)")
+    print(f"Test shape : {X_test.shape} ({groups_test.nunique()} signals)")
+    print(f"Positive-class ratio: overall {(y == POSITIVE_LABEL).mean():.4f}, "
+          f"train {(y_train == POSITIVE_LABEL).mean():.4f}, "
+          f"test {(y_test == POSITIVE_LABEL).mean():.4f}")
 
     all_results = []
 
@@ -377,6 +444,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
         tuned = tune_models(
             X_train,
             y_train,
+            groups_train,
             search_fraction=args.search_fraction,
             n_iter_svm=args.n_iter_svm,
             n_iter_rf=args.n_iter_rf,
