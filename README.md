@@ -54,21 +54,30 @@ This makes the project more relevant for healthcare-related classification tasks
 - SciPy
 - Joblib
 
-## Reported Results from the Original Notebook
+## Results
 
-The following values are taken from the executed notebook output. They were not re-run in this repository because the raw CSV dataset is not included.
+The dataset has 4000 rows but only 2283 unique `signal_id` values: one signal can contribute up to 7 rows. An earlier version split rows at random, so rows of the same signal could appear in both the training and the test set (data leakage), which makes test scores optimistic.
+
+The values below come from running `src/biomedical_signal_classifier.py --tune` after fixing this:
+
+- The train/test split and the cross-validation used for tuning are both **grouped by `signal_id`** (`StratifiedGroupKFold`), so every signal is entirely in train or entirely in test, while the class ratio is kept close to the overall ratio (positive class: 0.2430 overall, 0.2428 train, 0.2437 test).
+- The script stops with an error if any `signal_id` appears in both train and test.
+- **7 duplicate feature columns are dropped** in code, because they are exact copies of other columns (`ae_max`, `zcr_max`, `zcr_min`, `zcr_mean`, `zcr_median`, `zcr_std`, `cd_std`), leaving 58 features. The CSV file itself is unchanged.
+- Test set: 800 rows from 456 signals; training set: 3200 rows from 1827 signals.
 
 | Model | Accuracy | Sensitivity (+1) | Specificity | F1-score (+1) |
 |---|---:|---:|---:|---:|
-| SVM baseline | 0.7950 | 0.8763 | 0.7690 | 0.6746 |
-| Random Forest baseline | 0.8725 | 0.6289 | 0.9505 | 0.7052 |
-| Tuned SVM | 0.8225 | 0.8918 | 0.8003 | 0.7090 |
-| Tuned Random Forest | 0.8775 | 0.7113 | 0.9307 | 0.7380 |
+| SVM baseline | 0.8012 | 0.9026 | 0.7686 | 0.6888 |
+| Random Forest baseline | 0.8550 | 0.5949 | 0.9388 | 0.6667 |
+| Tuned SVM | 0.8288 | 0.8667 | 0.8165 | 0.7116 |
+| Tuned Random Forest | 0.8500 | 0.7692 | 0.8760 | 0.7143 |
+
+These results come from a **single train/test split**, so differences of a few points between models may be due to chance.
 
 ### Interpretation
 
-The tuned SVM achieved the highest sensitivity, meaning it detected more positive cases.  
-The tuned Random Forest achieved the best overall accuracy, specificity, and F1-score, making it the stronger balanced model in the reported experiment.
+The baseline SVM achieved the highest sensitivity, meaning it detected the most positive cases.  
+The baseline Random Forest achieved the highest accuracy and specificity but missed many positive cases, and the tuned Random Forest achieved the highest F1-score, closely followed by the tuned SVM.
 
 ## Project Structure
 
